@@ -1,0 +1,81 @@
+name: Validate Taxonomy
+
+# Checks the curation tables on every pull request: table consistency and
+# Cell Ontology terms (validate_annotation.py), then a CAS export validated
+# against the BICAN schema and converted to RDF. Nothing is committed.
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    paths:
+      - 'curation_tables/**'
+      - '*_project_config.yaml'
+      - '.github/workflows/validate.yml'
+      - '.github/scripts/**'
+  push:
+    branches:
+      - main
+    paths:
+      - 'curation_tables/**'
+      - '*_project_config.yaml'
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python environment
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        # cas-tools still imports pkg_resources, which setuptools 81 removed.
+        run: |
+          python -m pip install --upgrade pip
+          pip install tdta cas-tools "setuptools<81"
+
+      - name: Fetch CL SemSQL database
+        # The cl.db attached to the latest CL release; oaklib reads it from its pystow cache.
+        run: |
+          mkdir -p ~/.data/oaklib
+          curl -fsSL --retry 3 https://github.com/obophenotype/cell-ontology/releases/latest/download/cl.db.gz | gunzip > ~/.data/oaklib/cl.db
+
+      - name: Check table and Cell Ontology terms
+        # On a pull request, compare with the base branch: a CL label with no ID
+        # fails only where the pull request introduces it.
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          baseline=()
+          if [ -n "$BASE_SHA" ]; then
+            mkdir -p "$RUNNER_TEMP/base"
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            git archive "$BASE_SHA" curation_tables | tar -x -C "$RUNNER_TEMP/base"
+            baseline=(--baseline "$RUNNER_TEMP/base/curation_tables")
+          fi
+          python .github/scripts/validate_annotation.py curation_tables ~/.data/oaklib/cl.db "${baseline[@]}"
+
+      - name: Export CAS JSON and validate against the BICAN schema
+        run: |
+          tdta export -f ./curation_tables -o "$RUNNER_TEMP/taxonomy.json" -c ./
+          cas validate --schema bican --data "$RUNNER_TEMP/taxonomy.json"
+
+      - name: Convert to RDF
+        # cas2rdf rejects CL terms that aren't in cl.db yet (minted since the last
+        # CL release); add any the annotation table uses.
+        run: |
+          python .github/scripts/add_unreleased_cl_terms.py curation_tables/annotation.tsv ~/.data/oaklib/cl.db
+          taxonomy_id=$(basename "$(ls *.json | head -n 1)" .json)
+          cas cas2rdf --schema bican \
+            --data "$RUNNER_TEMP/taxonomy.json" \
+            --ontology_ns "$taxonomy_id" \
+            --ontology_iri "https://purl.brain-bican.org/ontology/$taxonomy_id/" \
+            --out "$RUNNER_TEMP/$taxonomy_id.rdf" \
+            --exclude_cells
