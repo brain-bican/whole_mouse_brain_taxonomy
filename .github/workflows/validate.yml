@@ -48,7 +48,19 @@ jobs:
           curl -fsSL --retry 3 https://github.com/obophenotype/cell-ontology/releases/latest/download/cl.db.gz | gunzip > ~/.data/oaklib/cl.db
 
       - name: Check table and Cell Ontology terms
-        run: python .github/scripts/validate_annotation.py curation_tables ~/.data/oaklib/cl.db
+        # On a pull request, compare with the base branch: a CL label with no ID
+        # fails only where the pull request introduces it.
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          baseline=()
+          if [ -n "$BASE_SHA" ]; then
+            mkdir -p "$RUNNER_TEMP/base"
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            git archive "$BASE_SHA" curation_tables | tar -x -C "$RUNNER_TEMP/base"
+            baseline=(--baseline "$RUNNER_TEMP/base/curation_tables")
+          fi
+          python .github/scripts/validate_annotation.py curation_tables ~/.data/oaklib/cl.db "${baseline[@]}"
 
       - name: Export CAS JSON and validate against the BICAN schema
         run: |

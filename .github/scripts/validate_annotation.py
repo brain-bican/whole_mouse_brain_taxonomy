@@ -9,7 +9,7 @@ Table checks:
 
 Cell Ontology checks, against the SemSQL cl.db of the latest CL release:
 - cell_ontology_term_id is a CL CURIE (CL:nnnnnnn) and cell_ontology_term is
-  filled in whenever the ID is (a label with no ID is only a warning);
+  filled in whenever the ID is;
 - the term exists and is a cell type (a subclass of CL:0000000);
 - the term is not obsolete (the replacement is named, where CL gives one);
 - cell_ontology_term matches the CL label.
@@ -17,11 +17,18 @@ A term missing from the release is looked up on CL master. If it is there,
 the term was minted since the last release: that is reported as a warning,
 and its label is checked against master instead.
 
-Prints every problem found and exits 1 if there is any error.
+A CL label with no ID is a warning. With --baseline (the curation_tables of
+the branch a pull request merges into), it is an error when the pull request
+introduces it, so existing cases don't block unrelated changes.
 
-Usage: validate_annotation.py <curation_tables dir> <cl.db>
+Prints every problem found and exits 1 if there is any error. Under GitHub
+Actions, problems are also emitted as annotations on annotation.tsv and
+listed in the job summary.
+
+Usage: validate_annotation.py <curation_tables dir> <cl.db> [--baseline <dir>]
 """
-import csv
+import argparse
+import os
 import re
 import sqlite3
 import sys
@@ -35,54 +42,69 @@ CL_EDIT_URL = (
 CL_CURIE = re.compile(r"^CL:\d{7}$")
 
 
-def read_tsv(path):
+class Problems:
+    def __init__(self):
+        self.items = []  # (level, file, line, accession, message)
+
+    def add(self, level, file, line, accession, message):
+        self.items.append((level, file, line, accession, message))
+
+    def error(self, *args):
+        self.add("error", *args)
+
+    def warning(self, *args):
+        self.add("warning", *args)
+
+    def count(self, level):
+        return sum(1 for item in self.items if item[0] == level)
+
+
+def read_tsv(path, problems):
     with open(path, newline="") as f:
         lines = f.read().splitlines()
     header = lines[0].split("\t")
     rows = []
-    errors = []
     for n, line in enumerate(lines[1:], start=2):
         if not line.strip():
             continue
         fields = line.split("\t")
         if len(fields) != len(header):
-            errors.append(
-                f"{path.name} line {n}: {len(fields)} fields, expected {len(header)}"
+            problems.error(
+                path.name, n, "", f"{len(fields)} fields, expected {len(header)}"
             )
             continue
         rows.append((n, dict(zip(header, fields))))
-    return rows, errors
+    return rows
 
 
-def check_table(rows, labelsets):
-    errors = []
+def check_table(rows, labelsets, problems):
     by_acc = {}
     for n, r in rows:
         acc = r["cell_set_accession"]
         if not acc:
-            errors.append(f"line {n}: empty cell_set_accession")
+            problems.error("annotation.tsv", n, "", "empty cell_set_accession")
         elif acc in by_acc:
-            errors.append(f"line {n}: duplicate cell_set_accession {acc}")
+            problems.error("annotation.tsv", n, acc, f"duplicate cell_set_accession {acc}")
         else:
             by_acc[acc] = r
         if r["labelset"] not in labelsets:
-            errors.append(
-                f"line {n} ({acc}): labelset '{r['labelset']}' is not in labelset.tsv"
+            problems.error(
+                "annotation.tsv", n, acc,
+                f"labelset '{r['labelset']}' is not in labelset.tsv",
             )
     for n, r in rows:
         parent = r["parent_cell_set_accession"]
+        acc = r["cell_set_accession"]
         if not parent:
             continue
         if parent not in by_acc:
-            errors.append(
-                f"line {n} ({r['cell_set_accession']}): parent {parent} is not in the table"
-            )
+            problems.error("annotation.tsv", n, acc, f"parent {parent} is not in the table")
         elif r["parent_cell_set_name"] != by_acc[parent]["cell_label"]:
-            errors.append(
-                f"line {n} ({r['cell_set_accession']}): parent_cell_set_name "
-                f"'{r['parent_cell_set_name']}' should be '{by_acc[parent]['cell_label']}'"
+            problems.error(
+                "annotation.tsv", n, acc,
+                f"parent_cell_set_name '{r['parent_cell_set_name']}' should be "
+                f"'{by_acc[parent]['cell_label']}'",
             )
-    return errors
 
 
 def cl_release_terms(cl_db, curies):
@@ -134,24 +156,41 @@ def cl_master_labels(curies):
     return labels
 
 
-def check_cl_terms(rows, cl_db):
-    errors, warnings = [], []
+def labels_without_id(rows):
+    """Return {(accession, label)} for rows with a CL label but no CL ID."""
+    return {
+        (r["cell_set_accession"], r["cell_ontology_term"].strip())
+        for _, r in rows
+        if r["cell_ontology_term"].strip() and not r["cell_ontology_term_id"].strip()
+    }
+
+
+def check_cl_terms(rows, cl_db, problems, baseline=None):
     used = {}
     for n, r in rows:
         curie = r["cell_ontology_term_id"].strip()
         label = r["cell_ontology_term"].strip()
-        where = f"line {n} ({r['cell_set_accession']})"
+        acc = r["cell_set_accession"]
         if not curie:
-            # A label with no ID is often a placeholder for a pending mapping or new term request.
+            # A label with no ID is often a placeholder for a pending mapping
+            # or new term request: an error only where a pull request adds it.
             if label:
-                warnings.append(f"{where}: cell_ontology_term '{label}' has no cell_ontology_term_id")
+                level = "error" if baseline is not None and (acc, label) not in baseline else "warning"
+                note = " (introduced by this pull request)" if level == "error" else ""
+                problems.add(
+                    level, "annotation.tsv", n, acc,
+                    f"cell_ontology_term '{label}' has no cell_ontology_term_id{note}",
+                )
             continue
         if not CL_CURIE.match(curie):
-            errors.append(f"{where}: cell_ontology_term_id '{curie}' is not a CL CURIE (CL:nnnnnnn)")
+            problems.error(
+                "annotation.tsv", n, acc,
+                f"cell_ontology_term_id '{curie}' is not a CL CURIE (CL:nnnnnnn)",
+            )
             continue
         if not label:
-            errors.append(f"{where}: {curie} has no cell_ontology_term")
-        used.setdefault(curie, []).append((where, label))
+            problems.error("annotation.tsv", n, acc, f"{curie} has no cell_ontology_term")
+        used.setdefault(curie, []).append((n, acc, label))
 
     release = cl_release_terms(cl_db, used)
     unreleased = sorted(set(used) - set(release))
@@ -162,46 +201,90 @@ def check_cl_terms(rows, cl_db):
             cl_label, is_cell, obsolete, replaced_by = release[curie]
             if obsolete:
                 hint = f"; replaced by {replaced_by}" if replaced_by else ""
-                for where, _ in uses:
-                    errors.append(f"{where}: {curie} is obsolete in CL{hint}")
+                for n, acc, _ in uses:
+                    problems.error("annotation.tsv", n, acc, f"{curie} is obsolete in CL{hint}")
                 continue
             if not is_cell:
-                for where, _ in uses:
-                    errors.append(f"{where}: {curie} '{cl_label}' is not a cell type (CL:0000000)")
+                for n, acc, _ in uses:
+                    problems.error(
+                        "annotation.tsv", n, acc,
+                        f"{curie} '{cl_label}' is not a cell type (CL:0000000)",
+                    )
         elif curie in master:
             cl_label = master[curie]
-            for where, _ in uses:
-                warnings.append(f"{where}: {curie} is on CL master but not yet in a CL release")
-        else:
-            for where, _ in uses:
-                errors.append(f"{where}: {curie} is not in CL (release or master)")
-            continue
-        for where, label in uses:
-            if label and label != cl_label:
-                errors.append(
-                    f"{where}: cell_ontology_term '{label}' does not match the CL label "
-                    f"of {curie}: '{cl_label}'"
+            for n, acc, _ in uses:
+                problems.warning(
+                    "annotation.tsv", n, acc,
+                    f"{curie} is on CL master but not yet in a CL release",
                 )
-    return errors, warnings
+        else:
+            for n, acc, _ in uses:
+                problems.error(
+                    "annotation.tsv", n, acc, f"{curie} is not in CL (release or master)"
+                )
+            continue
+        for n, acc, label in uses:
+            if label and label != cl_label:
+                problems.error(
+                    "annotation.tsv", n, acc,
+                    f"cell_ontology_term '{label}' does not match the CL label "
+                    f"of {curie}: '{cl_label}'",
+                )
 
 
-def main(tables_dir, cl_db):
-    tables = Path(tables_dir)
-    rows, errors = read_tsv(tables / "annotation.tsv")
-    labelset_rows, labelset_errors = read_tsv(tables / "labelset.tsv")
-    errors += labelset_errors
-    labelsets = {r["name"] for _, r in labelset_rows}
-    errors += check_table(rows, labelsets)
-    cl_errors, warnings = check_cl_terms(rows, cl_db)
-    errors += cl_errors
+def report(problems, tables_dir, n_rows):
+    order = sorted(problems.items, key=lambda p: (p[0] != "error", p[1], p[2]))
+    for level, file, line, acc, message in order:
+        where = f"{file} line {line}" + (f" ({acc})" if acc else "")
+        print(f"{level.upper()}: {where}: {message}")
+    summary = (
+        f"{n_rows} rows checked: {problems.count('error')} error(s), "
+        f"{problems.count('warning')} warning(s)."
+    )
+    print(summary)
 
-    for w in warnings:
-        print(f"WARNING: {w}")
-    for e in errors:
-        print(f"ERROR: {e}")
-    print(f"{len(rows)} rows checked: {len(errors)} error(s), {len(warnings)} warning(s).")
-    return 1 if errors else 0
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    for level, file, line, acc, message in order:
+        text = (f"{acc}: " if acc else "") + message
+        text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::{level} file={tables_dir}/{file},line={line}::{text}")
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step_summary:
+        with open(step_summary, "a") as f:
+            f.write(f"## Curation table checks\n\n{summary}\n\n")
+            if order:
+                f.write("| Level | Line | Cell set | Problem |\n|---|---|---|---|\n")
+                for level, file, line, acc, message in order:
+                    cell = message.replace("|", "\\|")
+                    f.write(f"| {level} | {file}:{line} | {acc} | {cell} |\n")
+                f.write("\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("tables_dir")
+    parser.add_argument("cl_db")
+    parser.add_argument(
+        "--baseline",
+        help="curation_tables of the base branch; a CL label with no ID is an "
+        "error only if it is not there",
+    )
+    args = parser.parse_args()
+
+    tables = Path(args.tables_dir)
+    problems = Problems()
+    rows = read_tsv(tables / "annotation.tsv", problems)
+    labelsets = {r["name"] for _, r in read_tsv(tables / "labelset.tsv", problems)}
+    check_table(rows, labelsets, problems)
+    baseline = None
+    if args.baseline:
+        baseline = labels_without_id(read_tsv(Path(args.baseline) / "annotation.tsv", Problems()))
+    check_cl_terms(rows, args.cl_db, problems, baseline)
+
+    report(problems, args.tables_dir.rstrip("/"), len(rows))
+    return 1 if problems.count("error") else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(*sys.argv[1:]))
+    sys.exit(main())
